@@ -1,0 +1,1838 @@
+---
+title: "British Columbia Wildfire Analysis (2012-2024)"
+author: "Zhengyang Li"
+date: "`r Sys.Date()`"
+format:
+  html:
+    embed-resources: true
+    toc: true
+    toc-depth: 3
+    toc-location: left
+    number-sections: false
+    code-fold: true
+    code-tools: true
+    theme: cosmo
+    fig-width: 10
+    fig-height: 6
+    fig-dpi: 300
+    df-print: paged
+execute:
+  echo: true
+  message: false
+  warning: false
+editor: 
+  markdown: 
+    wrap: 72
+---
+
+# Introduction
+
+Wildfires have always been part of British Columbia's landscape, but
+recent extreme fire seasons—like 2017 and 2021—have raised questions
+about whether fire patterns are changing.
+
+This report analyzes wildfire records from 2012 to 2024 to understand
+recent patterns in fire activity across the province. The analysis
+focuses on two main questions:
+
+1.  How have wildfire frequency, size, and spatial distribution changed
+    over this period?
+2.  How do different fire causes (e.g., human-caused vs.
+    lightning-caused) relate to fire behavior and location?
+
+The dataset used in this report comes from **BC Wildfire Service KMZ
+files**, which contain point locations and recorded fire attributes.
+Because these files come from multiple overlapping sources, the data
+required careful parsing, cleaning, variable harmonization, and
+deduplication. To ensure reliability, the processed dataset was compared
+against official wildfire statistics for overlapping years.
+
+The results provide a clear overview of how wildfire patterns have
+evolved, where major fire activity is concentrated, and how ignition
+causes relate to fire behavior. These insights help build a more
+complete picture of wildfire dynamics in British Columbia in recent
+years.
+
+**Note**: This analysis assumes the BC Wildfire KMZ files are located in
+the same directory as this document. If files are in a different
+location, please update the file paths in the code chunks below.
+
+```{r setup}
+
+library(sf)
+library(tidyverse)
+library(httr)
+library(xml2)
+library(rvest)
+library(tmap)
+library(leaflet)
+library(jsonlite)
+library(rnaturalearth)   # install.packages("if needed")
+library(rnaturalearthdata)
+```
+
+# 1. Data Preprocessing
+
+## 1.1 Loading KMZ Files
+
+British Columbia wildfire data is distributed across multiple KMZ
+(zipped KML) files, each covering overlapping time periods from 2010 to
+2024. We systematically extract and combine these files to create a
+comprehensive dataset.
+
+```{r import-data}
+
+# List of KMZ files covering 2010-2024
+kmz_files <- c(
+  "BC Fire Points 2010-2012.kmz",
+  "BC Fire Points 2011-2013.kmz",
+  "BC Fire Points 2012-2014.kmz",
+  "BC Fire Points 2013-2015.kmz",
+  "BC Fire Points 2014-2016.kmz",
+  "BC Fire Points 2015-2017.kmz",
+  "BC Fire Points 2016-2018.kmz",
+  "BC Fire Points 2017-2019.kmz",
+  "BC_Fire_Points_and_Perimeters_2019_2021.kmz",
+  "BC Fire Points 2020-2022.kmz",
+  "BC Fire Points 2023.kmz",
+  "BC Fire Points 2024.kmz"
+)
+
+# Initialize storage list
+fire_list <- list()
+
+# Extract and combine all KMZ files
+for (file in kmz_files) {
+  folder <- tempfile(pattern = "kmz_", tmpdir = ".")
+  unzip(file, exdir = folder, overwrite = TRUE)
+  
+  kml_path <- file.path(folder, "doc.kml")
+  layers <- st_layers(kml_path)
+  
+  # Read each layer
+  for (layer_name in layers$name) {
+    
+    # Filter: Only keep "Point" layers, exclude "Perimeter" layers
+    if (str_detect(layer_name, regex("Perimeter", ignore_case = TRUE))) next
+    
+    layer_data <- st_read(kml_path, layer = layer_name, quiet = TRUE)
+    layer_data$source_file <- file
+    layer_data$layer_name <- layer_name
+    
+    fire_list[[length(fire_list) + 1]] <- layer_data
+  }
+}
+
+# Combine all layers
+fire_points <- bind_rows(fire_list)
+
+# Clean layer names
+fire_points <- fire_points |>
+  mutate(layer_name = str_trim(layer_name))
+
+nrow(fire_points)
+```
+
+**Result:** We imported **57,937** fire records from **12** KMZ files,
+covering **2010–2024**.
+
+## 1.2 Investigating Data Structure
+
+The KMZ files store fire attributes inside an HTML-formatted
+`Description` field. Because attribute completeness varies by year, we
+first check how consistently these descriptions are available. We then
+demonstrate how the attribute tables embedded in the HTML can be parsed
+into structured columns.
+
+This step includes:
+
+1.  Checking which layers contain usable attribute descriptions
+2.  Parsing one example `Description` field to show its internal
+    structure
+
+### 1.2.1 Description Field Availability
+
+```{r check-descriptions}
+
+# Check description availability by layer
+desc_availability <- fire_points |>
+  st_drop_geometry() |>
+  mutate(has_desc = !is.na(Description) & Description != "") |>
+  group_by(layer_name) |>
+  summarise(
+    total = n(),
+    with_desc = sum(has_desc),
+    pct_with_desc = round(mean(has_desc) * 100, 1)
+  ) |>
+  arrange(layer_name)
+print(desc_availability)
+
+```
+
+### 1.2.2 HTML Parsing Example
+
+Below is an example of how fire attributes are stored inside the
+Description field. The text is formatted as an HTML table, which we
+parse using the rvest package.
+
+```{r parsing-demo}
+
+# Find first record with valid description
+first_valid_idx <- which(!is.na(fire_points$Description) & 
+                          fire_points$Description != "")[1]
+
+# Show raw HTML (truncated)
+cat(substr(fire_points$Description[first_valid_idx], 1, 500), "...\n\n")
+
+# Parse HTML using read_html()
+html_content <- read_html(fire_points$Description[first_valid_idx])
+
+# Extract table rows using xml_find_all()
+trs <- xml_find_all(html_content, "//tr")
+
+# Extract key-value pairs
+variables <- character()
+values <- character()
+
+for (tr in trs) {
+  tds <- xml_find_all(tr, "./td") |> html_text(trim = TRUE)
+  if (length(tds) == 2) {
+    variables <- c(variables, tds[1])
+    values <- c(values, tds[2])
+  }
+}
+
+# Display example
+fire_info_example <- tibble(Variable = variables, Value = values)
+print(fire_info_example)
+
+```
+
+**Key Findings**
+
+1.  Full attributes available for 2010–2022 and 2024
+2.  2023 records contain coordinates only, with no attribute
+    descriptions
+3.  Variable names vary across years, requiring standardization in later
+    steps
+
+## 1.3 Data Parsing and Cleaning
+
+After confirming how fire attributes are stored, the next step is to
+convert the HTML-formatted `Description` fields into a usable tabular
+structure, standardize variable names across different years, and
+address special cases such as 2023 data and duplicate records from
+overlapping KMZ files.
+
+### 1.3.1 Parsing Attribute Tables
+
+The `Description` field contains key fire attributes formatted as an
+HTML table. To convert these into real columns, we apply a custom
+parsing function and use `purrr::map_dfr()` to run it efficiently across
+all records.
+
+```{r parse-function}
+
+# Custom function to parse HTML Description fields
+parse_description <- function(desc) {
+  # Handle empty descriptions
+  if (is.na(desc) || desc == "") {
+    return(tibble())
+  }
+  
+  # Safely parse HTML
+  html <- try(read_html(charToRaw(desc)), silent = TRUE)
+  if (inherits(html, "try-error")) {
+    return(tibble())
+  }
+  
+  # Extract table rows
+  trs <- xml_find_all(html, "//tr")
+  vars <- character()
+  vals <- character()
+  
+  for (tr in trs) {
+    td <- xml_find_all(tr, "./td") |> html_text(trim = TRUE)
+    if (length(td) == 2) {  # Only process variable-value pairs
+      vars <- c(vars, td[1])
+      vals <- c(vals, td[2])
+    }
+  }
+  
+  # Convert to wide format (one row per fire)
+  tibble(variable = vars, value = vals) |>
+    pivot_wider(names_from = variable, values_from = value)
+}
+
+# Apply parsing function to all records using map_dfr()
+parsed_data <- fire_points$Description |>
+  map_dfr(parse_description, .id = "row_id") |>
+  mutate(row_id = as.integer(row_id))
+
+# Merge with spatial data
+fire_points <- fire_points |>
+  mutate(row_id = row_number()) |>
+  left_join(parsed_data, by = "row_id") |>
+  select(-Description, -row_id)
+
+cat("Dataset now has", nrow(fire_points), "rows and", ncol(fire_points), "columns\n\n")
+```
+
+**Results**: The parsing process successfully extracted 28 attributes
+across the dataset using `read_html()`, `xml_find_all()`, and
+`map_dfr()`. These columns will be used in subsequent cleaning and
+analysis steps.
+
+### 1.3.2 Harmonizing Variable Names
+
+Because datasets from different years use slightly different naming
+conventions (for example, FIRE_YEAR vs. FIREYEAR), we standardize all
+relevant fields into a single, consistent set of variable names. This
+ensures that FIREYEAR, FIRENUMBER, CURRENTSIZE, and other key attributes
+are aligned before analysis. We standardize all variable names using
+`case_when()` logic.
+
+```{r harmonize-vars}
+#| warning: false 
+
+# Identify existing columns
+existing_cols <- names(fire_points)
+cat("Current columns in fire_points:\n")
+print(names(fire_points))
+
+# Harmonize variable names
+fire_points <- fire_points |>
+  mutate(
+    FIREYEAR_unified = case_when(
+      !is.na(.data[["FIRE_YEAR"]]) ~ as.integer(.data[["FIRE_YEAR"]]),
+      !is.na(.data[["FIREYEAR"]]) ~ as.integer(.data[["FIREYEAR"]]),
+      !is.na(.data[["YEAR"]]) ~ as.integer(.data[["YEAR"]]),
+      TRUE ~ NA_integer_
+    ),
+    FIRENUMBER_unified = case_when(
+      !is.na(.data[["FIRE_NUMBER"]]) ~ as.character(.data[["FIRE_NUMBER"]]),
+      !is.na(.data[["FIRENUMBER"]]) ~ as.character(.data[["FIRENUMBER"]]),
+      !is.na(.data[["Fire Number"]]) ~ as.character(.data[["Fire Number"]]),
+      TRUE ~ NA_character_
+    ),
+    CURRENTSIZE_unified = case_when(
+      !is.na(.data[["CURRENT_SIZE"]]) ~ as.numeric(.data[["CURRENT_SIZE"]]),
+      !is.na(.data[["CURRENTSIZE"]]) ~ as.numeric(.data[["CURRENTSIZE"]]),
+      !is.na(.data[["FIRE_SIZE_HA"]]) ~ as.numeric(.data[["FIRE_SIZE_HA"]]),
+      TRUE ~ NA_real_
+    ),
+    FIRETYPE_unified = case_when(
+      !is.na(.data[["FIRE_TYPE"]]) ~ as.character(.data[["FIRE_TYPE"]]),
+      !is.na(.data[["FIRETYPE"]]) ~ as.character(.data[["FIRETYPE"]]),
+      TRUE ~ NA_character_
+    ),
+    # Now existing_cols is defined, this will work
+    CAUSE_unified = if ("CAUSE_GENERAL_KMZ" %in% existing_cols) {
+      as.character(.data[["CAUSE_GENERAL_KMZ"]])
+    } else {
+      NA_character_
+    },
+    LATITUDE_unified = as.numeric(LATITUDE),
+    LONGITUDE_unified = as.numeric(LONGITUDE)
+  )
+
+# Remove redundant columns
+cols_to_remove <- c(
+  "FIRE_YEAR", "FIREYEAR", "YEAR",
+  "FIRE_NUMBER", "FIRENUMBER", "Fire Number",
+  "CURRENT_SIZE", "CURRENTSIZE", "FIRE_SIZE_HA",
+  "FIRE_TYPE", "FIRETYPE",
+  "CAUSE_GENERAL_KMZ",
+  "LATITUDE", "LONGITUDE"
+)
+
+fire_points <- fire_points |>
+  select(-any_of(cols_to_remove)) |>
+  rename(
+    FIREYEAR = FIREYEAR_unified,
+    FIRENUMBER = FIRENUMBER_unified,
+    CURRENTSIZE = CURRENTSIZE_unified,
+    FIRETYPE = FIRETYPE_unified,
+    CAUSE_GENERAL_KMZ = CAUSE_unified,
+    LATITUDE = LATITUDE_unified,
+    LONGITUDE = LONGITUDE_unified
+  )
+
+# Summary 
+cat("Total valid records:", nrow(fire_points), "\n")
+cat("Year range:", min(fire_points$FIREYEAR, na.rm = TRUE), "-",
+    max(fire_points$FIREYEAR, na.rm = TRUE), "\n\n")
+```
+
+**Result**: All core variables now use consistent naming from 2010–2024,
+and redundant/legacy column names have been removed.
+
+### 1.3.3 Special Case: 2023 Records
+
+The 2023 layer contains no attribute descriptions, only point locations.
+To retain these records in our analysis, we extract latitude/longitude
+from the geometry column and generate placeholder fire identifiers.
+
+```{r process-2023}
+
+# Identify 2023 records with valid geometry
+fire_2023_candidates <- fire_points |>
+  filter(layer_name == "BC Fire Point 2023") |>
+  filter(!st_is_empty(geometry))
+
+if (nrow(fire_2023_candidates) > 0) {
+  # Extract coordinates from geometry
+  coords_2023 <- st_coordinates(fire_2023_candidates)
+  
+  # Process 2023 fires
+  fire_2023_processed <- fire_2023_candidates |>
+    mutate(
+      FIREYEAR = 2023, # Assign 2023 as year
+      LATITUDE = coords_2023[, "Y"], # Extract lat/lon from geometry
+      LONGITUDE = coords_2023[, "X"],
+      # Generate FIRENUMBER if missing
+      FIRENUMBER = paste0("2023_", sprintf("%04d", row_number())), 
+      #Set size and cause to NA (unknown)
+      CURRENTSIZE = NA_real_,
+      CAUSE_GENERAL_KMZ = NA_character_,
+      FIRETYPE = NA_character_
+    )
+  
+  # Replace original 2023 records
+  fire_points <- fire_points |>
+    filter(layer_name != "BC Fire Point 2023") |>
+    bind_rows(fire_2023_processed)
+}
+```
+
+Note: 2023 records include location only (no size, cause, or type info).
+
+### 1.3.4 Creating Unique Fire Identifiers
+
+Because the same fire number can appear in multiple years, we construct
+a composite identifier FIRE_ID = YEAR-FIRENUMBER. This ensures that each
+fire event is uniquely represented.
+
+**Rationale**: The same fire number (e.g., "C10019") can appear in
+different years, so `YEAR-FIRENUMBER` ensures uniqueness. For example,
+`2013-C10019` and `2016-C10019` represent different fire events.
+
+```{r create-fire-id}
+
+# Create unique FIRE_ID (YEAR-FIRENUMBER format)
+fire_points <- fire_points |>
+  mutate(
+    FIRENUMBER = if_else(
+      is.na(FIRENUMBER) | FIRENUMBER == "",
+      paste0(FIREYEAR, "_", sprintf("%05d", row_number())),
+      FIRENUMBER
+    ),
+    FIRE_ID = paste(FIREYEAR, FIRENUMBER, sep = "-")
+  )
+
+# Sample to verify the issue
+fire_points |>
+  st_drop_geometry() |>
+  filter(FIRENUMBER == "C10019") |>
+  select(FIRE_ID, FIRENUMBER, FIREYEAR, CURRENTSIZE) |>
+  arrange(FIREYEAR) |>
+  head(10) |>
+  as.data.frame() |>
+  print()
+```
+
+### 1.3.5 Deduplication
+
+Since multiple KMZ files overlap in coverage, duplicate records exist.
+We remove duplicates based on the unique FIRE_ID, keeping the first
+occurrence.
+
+```{r deduplicate}
+
+# Record counts before deduplication
+records_before <- nrow(fire_points)
+unique_ids_before <- n_distinct(fire_points$FIRE_ID)
+duplicates_before <- records_before - unique_ids_before
+
+# Remove duplicates (keep first occurrence)
+fire_points <- fire_points |>
+  arrange(FIREYEAR, FIRENUMBER) |>
+  distinct(FIRE_ID, .keep_all = TRUE)
+
+# Record counts after deduplication
+records_after <- nrow(fire_points)
+duplicates_removed <- records_before - records_after
+```
+
+**Deduplication Summary**:
+
+1.  Records before: **57,937**
+2.  Unique fires identified: **29,389**
+3.  Duplicate entries removed: **28,548**
+
+### 1.3.6 Final Data Snapshot
+
+We now have a cleaned dataset ready for analysis, with standardized
+variable names and no duplicate events. Next, we will explore **the
+distribution of fire years**, summarize **fire activity by year**, and
+**examine fire causes** for the period 2014–2016.
+
+```{r final-summary}
+#| warning: false
+
+# Visualize final year distribution
+year_dist <- fire_points |>
+  st_drop_geometry() |>
+  count(FIREYEAR) |>
+  filter(FIREYEAR >= 2010)
+
+ggplot(year_dist, aes(x = FIREYEAR, y = n)) +
+  geom_col(fill = "#3498DB", alpha = 0.8) +
+  geom_text(aes(label = scales::comma(n)), vjust = -0.5, size = 3) +
+  scale_x_continuous(breaks = seq(2010, 2024, 1)) +
+  scale_y_continuous(labels = scales::comma) +
+  labs(
+    title = "Fire Records by Year (After Cleaning)",
+    x = "Year",
+    y = "Number of Fires"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 0.1),
+    panel.grid.minor = element_blank()
+  )
+
+# Fire size by year
+fire_by_year <- fire_points |>
+  st_drop_geometry() |>
+  group_by(FIREYEAR) |>
+  summarise(
+    count = n(),
+    total_area_ha = round(sum(CURRENTSIZE, na.rm = TRUE), 1),
+    mean_size_ha = round(mean(CURRENTSIZE, na.rm = TRUE), 2),
+    median_size_ha = round(median(CURRENTSIZE, na.rm = TRUE), 3),
+    max_size_ha = round(max(CURRENTSIZE, na.rm = TRUE), 1),
+    missing_size = sum(is.na(CURRENTSIZE))
+  ) |>
+  arrange(FIREYEAR)
+
+as.data.frame(fire_by_year)
+
+# Fires by cause (2014-2016 only)
+cause_summary <- fire_points |>
+  st_drop_geometry() |>
+  filter(!is.na(CAUSE_GENERAL_KMZ)) |>
+  count(CAUSE_GENERAL_KMZ, name = "fire_count") |>
+  arrange(desc(fire_count)) 
+
+as.data.frame(cause_summary)
+
+```
+
+**Key Data Limitations**
+
+1.  **2023 Missing Attributes**: Size, type, and cause are unavailable
+    and we have the point locations information
+2.  **Cause Data Scarcity**: Fire cause available only for 2014-2016
+    (14.2% of dataset)
+
+# 2. Data Validation
+
+Before analyzing fire patterns, we need to ensure that our processed
+dataset is trustworthy. To do this, we compare our fire records against
+official BC Government wildfire statistics for 2012–2017, focusing on
+fires ≥ 5 hectares.
+
+## 2.1 Web Scraping Official Statistics
+
+We use `rvest` to scrape wildfire records from the BC Wildfire Service
+website. This demonstrates how publicly available data can be collected
+and used to validate independently compiled datasets.
+
+```{r scrape-official-data}
+
+# Target URL containing official fire statistics
+url <- "https://www2.gov.bc.ca/gov/content/safety/wildfire-status/about-bcws/wildfire-statistics"
+
+# Read webpage and extract table using rvest
+webpage <- read_html(url)
+
+tables <- webpage |> 
+  html_elements("table") |> 
+  html_table()
+
+official_stats <- tables[[1]]
+
+# Display the table
+head(official_stats, 10)
+
+# Clean column names ((remove spaces, special characters))
+names(official_stats) <- make.names(names(official_stats))
+
+# Aggregate by year (2012-2017, fires ≥5 ha)
+official_summary <- official_stats |>
+  filter(Year >= 2012 & Year <= 2017) |>
+  group_by(Year) |>
+  summarise(
+    official_count = n(),
+    official_total_area = sum(Size..ha., na.rm = TRUE),
+    official_mean_size = mean(Size..ha., na.rm = TRUE),
+    official_median_size = median(Size..ha., na.rm = TRUE),
+    official_max_size = max(Size..ha., na.rm = TRUE)
+  )
+
+print(official_summary)
+```
+
+## 2.2 Comparison with Our Dataset
+
+Next, we summarize our cleaned dataset using the same criteria
+(2012–2017, fires ≥ 5 ha) and compare it directly with the official
+statistics.
+
+```{r prepare-comparison}
+library(glue)
+
+# Prepare our data for comparison (matching criteria: 2012-2017, ≥5 ha)
+our_stats <- fire_points |>
+  st_drop_geometry() |>
+  filter(FIREYEAR >= 2012 & FIREYEAR <= 2017) |>
+  filter(CURRENTSIZE >= 5) |>
+  group_by(FIREYEAR) |>
+  summarise(
+    fire_count = n(),
+    total_area_ha = round(sum(CURRENTSIZE, na.rm = TRUE), 1),
+    mean_size_ha = round(mean(CURRENTSIZE, na.rm = TRUE), 2),
+    median_size_ha = round(median(CURRENTSIZE, na.rm = TRUE), 2),
+    max_size_ha = round(max(CURRENTSIZE, na.rm = TRUE), 1),
+    fires_with_size = sum(!is.na(CURRENTSIZE))
+  ) |>
+  arrange(FIREYEAR)
+
+print(our_stats)
+
+# Create comparison table
+comparison <- our_stats |>
+  rename(Year = FIREYEAR) |>
+  left_join(official_summary, by = "Year") |>
+  mutate(
+    count_diff = fire_count - official_count,
+    count_pct_diff = round((fire_count / official_count - 1) * 100, 1),
+    coverage_rate = round((fire_count / official_count) * 100, 1),
+    area_pct_diff = round((total_area_ha / official_total_area - 1) * 100, 1)
+  )
+
+print(comparison |> 
+        select(Year, fire_count, official_count, coverage_rate, 
+               count_diff, count_pct_diff))
+
+# Overall comparison (2012-2017)
+overall_coverage <- round(sum(comparison$fire_count) / sum(comparison$official_count) * 100, 1)
+avg_coverage <- round(mean(comparison$coverage_rate), 1)
+
+area_agreement <- round(sum(comparison$total_area_ha) / sum(comparison$official_total_area) * 100, 1)
+
+cor_count <- round(cor(comparison$fire_count, comparison$official_count),3)
+cor_area <- round(cor(comparison$total_area_ha, comparison$official_total_area),3)
+
+cat(
+glue("
+Overall Comparison (2012–2017)
+
+• Our fires (≥5 ha): {format(sum(comparison$fire_count), big.mark = ',')}
+• Official fires (≥5 ha): {format(sum(comparison$official_count), big.mark = ',')}
+• Coverage rate: {overall_coverage}%
+• Average yearly coverage: {avg_coverage}%
+
+Burned Area Comparison
+• Our total burned area: {format(sum(comparison$total_area_ha), big.mark = ',')} ha
+• Official total burned area: {format(sum(comparison$official_total_area), big.mark = ',')} ha
+• Area agreement: {area_agreement}%
+
+Correlation Between Datasets
+• Fire count correlation (r): {cor_count}
+• Burned area correlation (r): {cor_area}
+")
+)
+
+```
+
+**Summary**: Our dataset matches official records very closely.
+
+1.  We recorded 1,116 large fires vs 1,108 in the official data → 100.7%
+    coverage
+2.  Total burned area is nearly identical (ours: 2,085,409 ha vs
+    official: 2,083,975 ha)
+3.  Temporal patterns align strongly (r = 0.992 for fire counts)
+4.  Burned area estimates show almost perfect agreement (r = 1)
+
+Together, this confirms that the dataset is complete, consistent, and
+reliable for trend and spatial analysis.
+
+## 2.3 Visual Comparison
+
+### 2.3.1 Fire Count Trends Over Time
+
+```{r plot-fire-count}
+#| warning: false
+#| fig-width: 10
+#| fig-height: 6
+#| fig-cap: "Annual fire count comparison showing strong agreement between datasets (r = 0.99)"
+
+comparison |>
+  select(Year, fire_count, official_count) |>
+  pivot_longer(cols = c(fire_count, official_count),
+               names_to = "source",
+               values_to = "count") |>
+  mutate(source = recode(source,
+                         "fire_count" = "Our Dataset",
+                         "official_count" = "Official Data")) |>
+  ggplot(aes(x = Year, y = count, color = source, group = source)) +
+  geom_line(linewidth = 1.5, alpha = 0.8) +
+  geom_point(size = 4) +
+  geom_text(aes(label = count), vjust = -1, size = 3.5, show.legend = FALSE) +
+  scale_color_manual(values = c("Our Dataset" = "#E74C3C", 
+                                 "Official Data" = "#3498DB")) +
+  labs(
+    title = "Annual Fire Count Comparison (2012-2017)",
+    subtitle = "Fires ≥5 hectares | Strong temporal correlation",
+    x = "Year",
+    y = "Number of Fires",
+    color = "Data Source",
+    caption = paste0("Overall agreement: ", 
+                     round(sum(comparison$fire_count) / sum(comparison$official_count) * 100, 1), 
+                     "% | Correlation: r = ", round(cor_count, 3))
+  ) +
+  scale_x_continuous(breaks = 2012:2017) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    plot.subtitle = element_text(size = 11, color = "gray30"),
+    legend.position = "bottom",
+    panel.grid.minor = element_blank()
+  )
+```
+
+Our dataset tracks official fire counts almost one-for-one over time,
+reinforcing that year classification and duplicate handling were done
+correctly.
+
+### 2.3.2 Total Burned Area
+
+```{r plot-area}
+#| warning: false
+#| fig-width: 10
+#| fig-height: 6
+#| fig-cap: "Total burned area comparison demonstrating high agreement in fire size estimates"
+
+comparison |>
+  select(Year, total_area_ha, official_total_area) |>
+  pivot_longer(cols = c(total_area_ha, official_total_area),
+               names_to = "source",
+               values_to = "area") |>
+  mutate(source = recode(source,
+                         "total_area_ha" = "Our Dataset",
+                         "official_total_area" = "Official Data")) |>
+  ggplot(aes(x = Year, y = area, fill = source)) +
+  geom_col(position = "dodge", alpha = 0.8, width = 0.7) +
+  geom_text(aes(label = scales::comma(area, accuracy = 1)),  # 自动加千分位逗号
+            position = position_dodge(width = 0.7),           # 和柱子对齐
+            vjust = -0.5,                                     # 标签在柱子上方一点
+            size = 2.5,) +
+  scale_fill_manual(values = c("Our Dataset" = "#E74C3C", 
+                                "Official Data" = "#3498DB")) +
+  scale_y_continuous(labels = scales::comma) +
+  scale_x_continuous(breaks = 2012:2017) +
+  labs(
+    title = "Total Burned Area Comparison (2012-2017)",
+    subtitle = paste0("Area agreement: ", area_agreement, "% | High concordance in fire size estimates"),
+    x = "Year",
+    y = "Total Area Burned (hectares)",
+    fill = "Data Source"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    plot.subtitle = element_text(size = 11, color = "gray30"),
+    legend.position = "bottom"
+  )
+```
+
+Total burned area estimates also align closely, suggesting that our fire
+size extraction and cleaning process preserved the original size
+information.
+
+### 2.3.3 Spatial Distribution Comparison
+
+```{r spatial-comparison}
+#| fig-width: 10
+#| fig-height: 8
+#| fig-cap: "Spatial density contours showing similar fire occurrence patterns between datasets"
+#| message: false
+#| warning: false
+
+# Extract coordinates from official data
+convert_coords <- function(coord_str) {
+  parts <- strsplit(coord_str, " ")[[1]]
+  degrees <- as.numeric(parts[1])
+  minutes <- as.numeric(parts[2])
+  decimal <- degrees + minutes / 60
+  return(decimal)
+}
+
+official_spatial <- official_stats |>
+  filter(Year >= 2012 & Year <= 2017) |>
+  mutate(
+    lat_decimal = sapply(Latitude, convert_coords),
+    lon_decimal = -sapply(Longitude, convert_coords)
+  ) |>
+  filter(!is.na(lat_decimal) & !is.na(lon_decimal))
+
+# --- Prepare our spatial data ---
+our_spatial <- fire_points |>
+  filter(FIREYEAR >= 2012 & FIREYEAR <= 2017) |>
+  filter(CURRENTSIZE >= 5) |>
+  filter(!is.na(LATITUDE) & !is.na(LONGITUDE))
+
+# Plot desity contours 
+p_contours <- ggplot() +
+  # Official data contours
+  stat_density_2d(
+    data = official_spatial,
+    aes(x = lon_decimal, y = lat_decimal, color = "Official"),
+    bins = 8,
+    linewidth = 0.8,
+    alpha = 0.8
+  ) +
+  # Our data contours
+  stat_density_2d(
+    data = our_spatial |> st_drop_geometry(),
+    aes(x = LONGITUDE, y = LATITUDE, color = "Our Dataset"),
+    bins = 8,
+    linewidth = 0.8,
+    linetype = "dashed",
+    alpha = 0.8
+  ) +
+  scale_color_manual(
+    values = c("Official" = "#3498DB", "Our Dataset" = "#E74C3C"),
+    name = "Data Source"
+  ) +
+  coord_fixed(ratio = 1) +
+  labs(
+    title = "Spatial Density Contours Comparison",
+    subtitle = "Solid: Official data | Dashed: Our dataset | 2012-2017, fires ≥5 ha",
+    x = "Longitude (°W)",
+    y = "Latitude (°N)",
+    caption = "Contour lines show areas of high fire occurrence"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", size = 14, hjust = 0.5),
+    plot.subtitle = element_text(size = 11, hjust = 0.5),
+    legend.position = "bottom",
+    legend.title = element_text(face = "bold"),
+    panel.grid.minor = element_blank()
+  )
+
+print(p_contours)
+```
+
+Even when comparing spatial density patterns, both datasets highlight
+the same high-activity regions (especially BC’s interior), confirming
+location data accuracy.
+
+## 2.4 Validation Conclusions
+
+**Strengths**
+
+1\. High coverage (100.7%) confirms data completeness
+
+2\. Near-perfect temporal correlation (r \> 0.99) validates year
+assignment
+
+3\. Strong area agreement (100.1%) confirms size extraction accuracy
+
+4\. Spatial pattern alignment supports geographic reliability
+
+**Limitations**
+
+Roughly -0.7% of fires not captured, likely due to: - Different update
+timing between data sources - Minor reporting threshold differences -
+Incomplete digitization in some archived KMZ layers
+
+# 3. Comprehensive Wildfire Analysis and Visualizations
+
+This section answers the two research questions by examining how
+wildfires in British Columbia have changed over time and how fire causes
+relate to fire characteristics. The analysis combines temporal trends,
+size distributions, and spatial patterns to provide a complete view of
+wildfire dynamics from 2012 to 2024.
+
+## 3.1 Data Preparation
+
+To support the analysis, we first standardize the dataset and construct
+analytical variables:
+
+-   We focus on the study period **2012–2024**
+-   Fire sizes are log-transformed to handle the extremely skewed
+    distribution (making data points comparable on the same plot)
+-   Fires are grouped into **size categories** (e.g., small, medium,
+    large, very large)
+-   Years are grouped into **four time periods** to smooth year-to-year
+    variability
+-   Spatial and cause-based subsets are created for mapping and
+    statistical comparison
+
+```{r prepare-analysis-data}
+
+# Filter to study period
+fire_points_study <- fire_points |>
+  filter(FIREYEAR >= 2012 & FIREYEAR <= 2024)
+
+# Create analytical variables
+fire_points_full <- fire_points_study |>
+  mutate(
+    # Log-transformed size for better visualization
+    CURRENTSIZE_log = log10(CURRENTSIZE + 1),
+    
+    # Size categories
+    size_category = case_when(
+      is.na(CURRENTSIZE) ~ "Unknown",
+      CURRENTSIZE == 0 ~ "Minimal (0 ha)",
+      CURRENTSIZE < 1 ~ "Very Small (<1 ha)",
+      CURRENTSIZE < 10 ~ "Small (1-10 ha)",
+      CURRENTSIZE < 100 ~ "Medium (10-100 ha)",
+      CURRENTSIZE < 1000 ~ "Large (100-1000 ha)",
+      TRUE ~ "Very Large (≥1000 ha)"
+    ),
+    size_category = factor(size_category, levels = c(
+      "Minimal (0 ha)", "Very Small (<1 ha)", "Small (1-10 ha)",
+      "Medium (10-100 ha)", "Large (100-1000 ha)", 
+      "Very Large (≥1000 ha)", "Unknown"
+    )),
+    
+    # Time periods for analysis (2012-2024)
+    period = case_when(
+      FIREYEAR <= 2015 ~ "2012-2015",
+      FIREYEAR <= 2018 ~ "2016-2018",
+      FIREYEAR <= 2021 ~ "2019-2021",
+      TRUE ~ "2022-2024"
+    ),
+    period = factor(period, levels = c("2012-2015", "2016-2018", 
+                                       "2019-2021", "2022-2024"))
+  )
+
+# Subset datasets
+## Spatial dataset
+fire_points_spatial <- fire_points_full |>
+  filter(!is.na(LATITUDE), !is.na(LONGITUDE))
+
+## CAUSE dataset (2014-2016)
+fire_points_cause <- fire_points_full |>
+  filter(!is.na(CAUSE_GENERAL_KMZ)) |>
+  filter(FIREYEAR >= 2014 & FIREYEAR <= 2016)
+
+# Summary statistics
+summary_stats <- fire_points_full |>
+  st_drop_geometry() |>
+  group_by(FIREYEAR) |>
+  summarise(
+    fire_count = n(),
+    total_area_ha = sum(CURRENTSIZE, na.rm = TRUE),
+    mean_area_ha = mean(CURRENTSIZE, na.rm = TRUE),
+    median_area_ha = median(CURRENTSIZE, na.rm = TRUE),
+    fires_with_size = sum(!is.na(CURRENTSIZE))
+  )
+
+print(summary_stats, n = Inf)
+
+pct_spatial <- round(nrow(fire_points_spatial) / nrow(fire_points_full) * 100, 1)
+```
+
+This dataset contains wildfire records from 2012 to 2024. Among all
+27061 records, 24946(92.2%) include valid spatial coordinates, which
+allows geographic and mapping analysis. However, fire cause information
+is only available for 2014–2016, so analyses involving fire causes are
+limited to that period.
+
+## 3.2 Wildfire Trends (2012-2024)
+
+**Research Question**: How have wildfire patterns in British Columbia
+changed over the past decade in terms of frequency, size, and spatial
+distribution? (Question 1)
+
+### 3.2.1 Fire Frequency Trends
+
+The figure below shows how the number of recorded fires changed from
+2012 to 2024.
+
+```{r fig1-frequency}
+#| warning: false
+#| fig-width: 10
+#| fig-height: 6
+#| fig-cap: "Annual wildfire counts showing high inter-annual variability with peaks in 2018 and 2021. The 2023 data point (highlighted) represents location-only records."
+
+library(patchwork)
+library(scales)
+
+fig1_frequency <- ggplot(summary_stats, aes(x = FIREYEAR, y = fire_count)) +
+  geom_line(color = "#E74C3C", linewidth = 1.5, alpha = 0.85) +
+  geom_point(size = 3.2, color = "#E74C3C", alpha = 0.9) +
+  geom_smooth(method = "loess", se = TRUE, color = "#3498DB", 
+              fill = "#3498DB", alpha = 0.12, linetype = "dashed", linewidth = 0.9) +
+  geom_text(aes(label = fire_count), vjust = -1.2, size = 3.5, 
+            fontface = "bold", color = "gray20") +
+  
+  # Highlight 2023 (subtler)
+  annotate("rect", xmin = 2022.7, xmax = 2023.3, ymin = 0, ymax = Inf,
+           alpha = 0.1, fill = "orange") + 
+  annotate("text", x = 2023, y = max(summary_stats$fire_count) * 0.82,
+           label = "2023:\nNo size data", size = 3, fontface = "italic",
+           color = "gray40") +
+  
+  labs(
+    title = "Annual Wildfire Frequency in British Columbia (2012-2024)",
+    subtitle = "Fire counts are complete for all years; 2023 lacks fire size information",
+    x = "Year",
+    y = "Number of Wildfires",
+    caption = "Data: BC Wildfire Service"  
+  ) +
+  scale_x_continuous(breaks = 2012:2024) +
+  scale_y_continuous(labels = comma, breaks = seq(0, 3500, 500)) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold", size = 15),
+    plot.subtitle = element_text(size = 11, color = "gray30"),
+    plot.caption = element_text(hjust = 0, size = 9, color = "gray50"),
+    axis.title = element_text(face = "bold", size = 11),
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 10),
+    axis.text.y = element_text(size = 10),
+    panel.grid.minor = element_blank(),
+    panel.grid.major = element_line(color = "gray90"),
+    plot.margin = margin(10, 15, 10, 10)
+  )
+
+print(fig1_frequency)
+```
+
+Figure 1 shows pretty dramatic year-to-year swings in fire frequency.
+Some years like 2018 (3,210 fires) and 2021 (2,954 fires) had way more
+fires than average, while others like 2014 (1465 fires) were really
+quiet. The average is 2,082 fires per year, but that's almost
+meaningless given how much variation there is.
+
+What's interesting is that there's no clear upward trend—if climate
+change was simply causing more fires every year, you'd expect to see the
+line steadily climbing, but it doesn't. Instead, you get these episodic
+spikes. My guess is that extreme fire years are driven by specific
+conditions (like the 2021 heat dome in BC) rather than a gradual
+increase in baseline fire risk.
+
+One limitation: 2023 has location data for all fires (shown in the
+figure) but no size information, so I have no idea if it was actually a
+bad fire year or not. The count looks moderate, but that doesn't tell us
+much—see the next section on fire sizes for why that matters.
+
+### 3.2.2 Fire Size Trends
+
+The next figure examines how the **total area burned** and the **average
+size of individual fires** have changed over time.
+
+```{r fig2-size-trends}
+#| warning: false
+#| fig-width: 10
+#| fig-height: 8
+#| fig-cap: "Total and mean fire sizes showing extreme fire years in 2017, 2018, and 2021, when both fire frequency and individual fire sizes were elevated."
+
+summary_with_size <- summary_stats |>
+  filter(FIREYEAR != 2023)
+
+fig2a_total <- ggplot(summary_with_size, aes(x = FIREYEAR, y = total_area_ha)) +
+  geom_col(fill = "#E67E22", alpha = 0.85, width = 0.7) +
+  geom_text(aes(label = comma(round(total_area_ha, 0))), 
+            vjust = -0.5, size = 3, fontface = "bold", color = "gray30") +
+  labs(
+    title = "A. Total Area Burned",
+    x = NULL,
+    y = "Total Area (hectares)",
+    caption = "Extreme fire years: 2017, 2018, 2021"
+  ) +
+  scale_y_continuous(labels = comma, expand = expansion(mult = c(0, 0.1))) +
+  scale_x_continuous(breaks = seq(2012, 2024, 2)) +
+  theme_minimal(base_size = 11) +
+  theme(
+    plot.title = element_text(face = "bold", size = 12),
+    plot.caption = element_text(hjust = 0, size = 9, color = "gray50"),
+    axis.title.y = element_text(face = "bold", size = 10),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    panel.grid.minor = element_blank()
+  )
+
+fig2b_mean <- ggplot(summary_with_size, aes(x = FIREYEAR, y = mean_area_ha)) +
+  geom_line(color = "#9B59B6", linewidth = 1.3, alpha = 0.8) +
+  geom_point(size = 2.5, color = "#9B59B6", alpha = 0.9) +
+  geom_text(aes(label = comma(round(mean_area_ha, 1))), 
+            vjust = -1.2, 
+            size = 3.2, 
+            fontface = "bold",
+            color = "#2C3E50") +
+  geom_smooth(method = "loess", se = TRUE, color = "#3498DB",
+              fill = "#3498DB", alpha = 0.15, linetype = "dashed") +
+  labs(
+    title = "B. Mean Fire Size",
+    x = "Year",
+    y = "Mean Area (hectares)",
+    caption = "Dashed line shows smoothed trend"
+  ) +
+  scale_y_continuous(labels = comma) +
+  scale_x_continuous(breaks = seq(2012, 2024, 2)) +
+  theme_minimal(base_size = 11) +
+  theme(
+    plot.title = element_text(face = "bold", size = 12),
+    plot.caption = element_text(hjust = 0, size = 9, color = "gray50"),
+    axis.title = element_text(face = "bold", size = 10),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    panel.grid.minor = element_blank()
+  )
+
+fig2_combined <- fig2a_total / fig2b_mean +
+  plot_annotation(
+    title = "Wildfire Size Trends in British Columbia (2012-2022, 2024)",
+    subtitle = "2023 excluded: no fire size data available",
+    caption = "Data: BC Wildfire Service",
+    theme = theme(
+      plot.title = element_text(face = "bold", size = 15, hjust = 0),
+      plot.subtitle = element_text(size = 11, color = "gray30", hjust = 0),
+      plot.caption = element_text(hjust = 1, size = 9, color = "gray50")
+    )
+  )
+
+print(fig2_combined)
+```
+
+Figure 2 tells a more dramatic story than Figure 1. While fire frequency
+varies from year to year, the *total area burned* shows extreme spikes
+in 2017, 2018, and 2021—and more recently, 2024. These weren't just
+years with more fires; they were years with **bigger fires**.
+
+2018 stands out as the worst year in the dataset, with over 1.3 million
+hectares burned. To put that in perspective, that's roughly twice the
+total burned area of 2021, even though 2021 had *more* than 2900 fires,
+which is relatively close to 2018. This tells us that a handful of
+massive fires can dominate an entire season's burned area.
+
+The bottom panel (mean fire size) is all over the place, which makes
+sense—when you average fire sizes, a single 100,000-ha fire can pull the
+mean way up, even if most fires that year were tiny. The median fire
+size (not shown here, but see Figure 3) stays consistently small,
+confirming that most fires never get very large.
+
+Note: 2023 is excluded from this figure because we don't have fire size
+data for that year.
+
+### 3.2.3 Fire Size Distribution
+
+To understand how fire sizes are distributed across the study period, we
+visualize the full range of fire sizes using a log scale. This allows
+small and extremely large fires to be compared on the same plot.
+
+```{r fig3-distribution}
+#| warning: false
+#| fig-width: 10
+#| fig-height: 6
+#| fig-cap: "Distribution of fire sizes across time periods using log scale. Violin plots show the density of fires at different sizes, with most fires being small (<10 ha) but with long tails of very large fires (>1000 ha)."
+
+# Use a log10 transformation on fire size values so that very large fires
+# and small fires can be shown on the same scale for clearer comparison.
+
+fig3_distribution <- fire_points_full |>
+  st_drop_geometry() |>
+  filter(!is.na(CURRENTSIZE) & CURRENTSIZE > 0) |>
+  filter(FIREYEAR != 2023) |>
+  ggplot(aes(x = period, y = CURRENTSIZE, fill = period)) +
+  
+  # Violin (scaled to constant width for shape comparison)
+  geom_violin(alpha = 0.65, scale = "width", color = "gray30", linewidth = 0.3) +
+  
+  # Add boxplot outline only (transparent fill)
+  geom_boxplot(width = 0.12, alpha = 0, color = "gray20", linewidth = 0.35) +
+  
+  # Add median (black point)
+  stat_summary(
+    fun = median, geom = "point",
+    size = 2.5, color = "black"
+  ) +
+  
+  # Add mean (white point with black outline)
+  stat_summary(
+    fun = mean, geom = "point",
+    size = 2.5, color = "white", shape = 21, stroke = 0.8
+  ) +
+  
+  scale_fill_brewer(palette = "Set2") +
+  
+  # Clean log scale
+  scale_y_log10(
+    name = "Fire Size (hectares, log10 scale)",
+    breaks = c(1, 10, 100, 1000, 10000, 100000, 1000000),
+    labels = scales::comma
+  ) +
+  
+  labs(
+    title = "Distribution of Wildfire Sizes by Time Period (2012–2024)",
+    subtitle = "Violin shows density | Box shows quartiles | ● Median | ○ Mean",
+    x = "Time Period",
+    caption = "Data: BC Wildfire Service (excludes size=0 and year 2023)"
+  ) +
+  
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold", size = 15, hjust = 0),
+    plot.subtitle = element_text(size = 11, color = "gray30", hjust = 0),
+    plot.caption = element_text(size = 9, hjust = 0, color = "gray50"),
+    axis.title = element_text(face = "bold"),
+    axis.text.x = element_text(size = 11),
+    legend.position = "none",
+    panel.grid.minor = element_blank(),
+    panel.grid.major.y = element_line(color = "gray90")
+  )
+
+print(fig3_distribution)
+```
+
+This is probably the most important figure for understanding BC's fire
+regime. The violin plots show the full distribution of fire sizes across
+four time periods, and the pattern is remarkably consistent: **most
+fires are tiny, but a few are absolutely massive**.
+
+Look at the y-axis—it goes from 1 hectare all the way up to 1,000,000
+hectares. The fat part of each "violin" is down near the bottom, meaning
+the vast majority of fires are under 10 hectares (about the size of 10
+football fields). But then there's this long, thin tail stretching up to
+the stratosphere, representing fires over 10,000 hectares.
+
+The black dots show the median (typical fire), which is less than 0.1 ha
+for all periods. The white dots show the mean (average), which is way
+higher—hundreds of hectares in some periods. That huge gap between
+median and mean is the signature of a heavily skewed distribution: a few
+extreme fires are pulling the average way up.
+
+I tried making this plot with a linear scale first, and it was
+useless—you literally couldn't see anything except the handful of giant
+fires. The log scale lets you see both the small fires (which are most
+common) and the large fires (which burn most of the area) on the same
+plot.
+
+The fact that this distribution shape doesn't really change across time
+periods is interesting. It suggests BC's fire behavior is pretty
+stable—at least in terms of the *types* of fires that occur. What varies
+year-to-year is *how many* of those rare large fires happen to occur.
+
+### 3.2.4 Spatial Distribution
+
+To examine where wildfires occur across British Columbia, we map all
+fires with valid latitude and longitude and compare spatial patterns
+across four time periods (2012–2015, 2016–2018, 2019–2021, and
+2022–2024). This allows us to observe both persistent fire zones and
+emerging hotspots over time.
+
+```{r map1-spatial}
+#| fig-width: 12
+#| fig-height: 10
+#| fig-cap: "Spatial distribution of wildfires by time period (2012-2024)"
+#| warning: false
+
+tmap_mode("plot")
+
+map1_spatial <- tm_shape(fire_points_spatial) +
+  tm_dots(
+    fill = "period",
+    fill.scale = tm_scale(values = c("#66C2A5", "#FC8D62", "#8DA0CB", "#E78AC3")),
+    size = 0.08,
+    fill_alpha = 0.5
+  ) +
+  tm_facets(
+    by = "period",
+    ncol = 2,
+    nrow = 2,
+  ) +
+  tm_title("Spatial Distribution of Wildfires by Time Period (2012–2024)")+
+  tm_layout(
+    bg.color = "#F2F2F2", 
+    main.title.size = 1.2,
+    main.title.fontface = "bold",
+    frame = TRUE,
+    panel.labels = c("2012-2015", 
+                     "2016-2018",
+                     "2019-2021", 
+                     "2022-2024")
+  ) +
+  tm_scalebar(position = c("left", "bottom"), text.size = 0.6) +
+  tm_compass(position = c("right", "top"), size = 2) +
+  tm_credits("Data: BC Wildfire Service | Note: Includes all fires with location data",
+             position = c("left", "bottom"), size = 0.7)
+
+print(map1_spatial)
+
+fires_by_period <- fire_points_spatial |>
+  st_drop_geometry() |>
+  count(period)
+print(fires_by_period)
+```
+
+The four maps make it pretty clear: BC does not burn evenly. Fire counts
+fluctuate across periods (ranging from 5,562 to 6,849 fires), but the
+geographic pattern stays remarkably stable. Fires are heavily
+concentrated in the interior—specifically, the dry central plateau where
+you get hot summers, lots of conifer forest, and frequent lightning
+storms. The coast, by contrast, barely shows up on these maps, which
+makes sense given the wetter climate.
+
+One pattern that caught my attention is the gradual northward expansion.
+If you compare the 2012-2015 panel to the 2022-2024 panel, you can see
+fire activity creeping further north and east. I don't know if this is
+due to climate change making northern areas drier, or just natural
+variation, but it's noticeable.
+
+The core fire zones—around the Cariboo region and Thompson-Okanagan—stay
+hot across all four periods. This isn't surprising; these are regions
+where fire has always been part of the landscape. What's interesting is
+that despite huge year-to-year variation in fire *frequency* (Figure 1),
+the geographic *footprint* of fires stays pretty stable.
+
+Note: These maps include all fires with valid coordinates, including
+2023. Since 2023 data only has locations, you're seeing fire frequency
+but not fire severity for that year.
+
+### 3.2.5 Large Fire Distribution
+
+To better understand the role of extreme events, we map wildfires that
+burned **≥100 hectares**. These fires, while relatively rare, account
+for a large share of the total burned area. Bubble size and color
+represent burned area, allowing patterns to be interpreted visually.
+
+```{r map2-large-fires}
+#| echo: false
+#| fig-width: 10
+#| fig-height: 10
+#| fig-cap: "Distribution of large fires (≥100 ha) showing bubble size and color representing fire size. Largest fires concentrated in interior regions with a few extreme events (>50,000 ha) visible."
+#| warning: false
+
+library(rnaturalearth)
+library(rnaturalearthdata)
+
+# Get BC boundary
+bc_boundary <- ne_states(country = "Canada", returnclass = "sf") |>
+  filter(name == "British Columbia")
+
+# Prepare data
+background_fires <- fire_points_spatial |>
+  filter(FIREYEAR != 2023)
+
+large_fires <- fire_points_spatial |>
+  filter(FIREYEAR != 2023, CURRENTSIZE >= 100)
+
+cat("Background fires:", nrow(background_fires), "\n")
+cat("Large fires (≥100 ha):", nrow(large_fires), "\n")
+
+# Create optimized map
+tmap_mode("plot")
+
+map2_large_fires_final <- 
+  
+  # Layer 1: BC Province boundary
+  tm_shape(bc_boundary) +
+  tm_polygons(
+    fill = "#F8F9FA",
+    col = "#6C757D",
+    lwd = 1.2
+  ) +
+  
+  # Layer 2: Small background fires (all fires <100 ha)
+  tm_shape(background_fires |> filter(CURRENTSIZE < 100)) +
+  tm_dots(
+    fill = "#ADB5BD",
+    size = 0.04,
+    fill_alpha = 0.3
+  ) +
+  
+  # Layer 3: Large fires (≥100 ha) with size AND color
+  tm_shape(large_fires) +
+  tm_bubbles(
+    size = "CURRENTSIZE",
+    fill = "CURRENTSIZE",
+    size.scale = tm_scale(
+      values.scale = 1.5  # Scale factor for bubble sizes
+    ),
+    fill.scale = tm_scale(
+      # Warm palette: Yellow -> Orange -> Red -> Dark Red
+      values = c("#FFEDA0", "#FED976", "#FEB24C", "#FD8D3C", 
+                 "#FC4E2A", "#E31A1C", "#BD0026")
+    ),
+    fill_alpha = 0.78,
+    fill.legend = tm_legend(
+      title = "Fire Size (ha)",
+    ),
+    size.legend = tm_legend(
+      title = "Fire Size (ha)",
+    )
+  ) +
+  
+  # Title
+  tm_title(
+    text = "Large Wildfires (≥100 hectares) in British Columbia (2012-2022, 2024)"
+  ) +
+  
+  # Layout
+  tm_layout(
+    frame = TRUE,
+    bg.color = "white",
+    inner.margins = c(0.02, 0.02, 0.08, 0.02)
+  ) +
+  
+  # Map elements
+  tm_scalebar(
+    position = c("left", "bottom"),
+    text.size = 0.7
+  ) +
+  
+  tm_compass(
+    type = "8star",
+    position = c("right", "top"),
+    size = 2
+  ) +
+  
+  tm_credits(
+    text = "Data: BC Wildfire Service\nGray dots: fires <100 ha | Colored bubbles: fires ≥100 ha",
+    position = c("left", "bottom"),
+    size = 0.7
+  )
+
+print(map2_large_fires_final)
+```
+
+This map filters for fires ≥100 hectares and sizes the bubbles by burned
+area. Only 718 fires out of \~23,000 total (about 3%) make it onto this
+map, but these are the fires that really matter—they account for the
+vast majority of total burned area.
+
+The clustering is striking. Large fires are almost entirely concentrated
+in the central interior plateau, with a handful scattered across
+northern BC during 2012-2022 and 2024. You can see a few truly massive
+fires (the darkest red bubbles, representing 50,000+ hectares) that
+probably correspond to some of the extreme fire years we saw in Figure
+2.
+
+What you *don't* see is large fires near the coast, in the mountains, or
+near the provincial borders. This makes sense: coastal areas are too
+wet, mountainous terrain is fragmented and acts as a natural firebreak,
+and... well, I'm not sure why there are so few fires near borders, but
+it's a consistent pattern.
+
+The key takeaway is that when people talk about "catastrophic fire
+seasons" in BC, they're usually talking about what happens in this
+relatively small geographic area—the dry interior. That's where
+conditions allow small ignitions (whether human or lightning) to explode
+into landscape-scale events.
+
+### 3.2.6 Summary: What Question 1 Shows
+
+Looking back at the temporal, size, and spatial patterns, here's what
+stands out:
+
+**Fire frequency bounces around, not up or down.** There's no obvious
+long-term increase in fire counts from 2012-2024. Instead, you get
+extreme years (2018, 2021) followed by quieter periods. This episodic
+pattern makes sense if major fire years are driven by specific climate
+events—like droughts or heat domes—rather than a gradual warming trend.
+
+**A few large fires dominate the total damage.** Most fires stay under
+10 hectares and probably go unnoticed by anyone except local fire
+managers. But a handful of fires every year—maybe 2-3% of the total—grow
+into massive events (1,000+ hectares) that account for most of the
+burned area. That's why "fire frequency" and "fire severity" don't
+always align.
+
+**BC's fire geography is pretty stable.** Fires consistently cluster in
+the dry interior, especially the Cariboo and Thompson-Okanagan regions.
+The coast barely burns at all. There's some evidence of northward
+expansion in recent years, but the core fire zones haven't really
+changed.
+
+**The 2023 data gap is frustrating.** I can't assess fire size for 2023,
+which means I have no idea if it was an extreme year or not.
+[News](https://cdnsciencepub.com/doi/10.1139/cjfr-2024-0092 "The 2023 wildfires in British Columbia, Canada")
+reports suggested it was significant, but I can't verify that with this
+dataset.
+
+------------------------------------------------------------------------
+
+## 3.3 Fire Causes and Their Relationships
+
+**Research Question**: How does the cause of the fire (human vs.
+lightning) relate to fire size, frequency, and spatial distribution?
+(Question 2)
+
+### 3.3.1 Fire Cause Distribution
+
+The distribution of ignition causes during 2014–2016 is shown below:
+
+```{r cause-overview}
+
+cause_summary <- fire_points_cause |>
+  st_drop_geometry() |>
+  count(CAUSE_GENERAL_KMZ, name = "fire_count") |>
+  mutate(
+    percentage = round(fire_count / sum(fire_count) * 100, 1)
+  ) |>
+  arrange(desc(fire_count))
+
+cause_summary
+```
+
+```{r fig4-cause-pie}
+#| fig-width: 8
+#| fig-height: 6
+#| fig-cap: "Distribution of fire causes (2014-2016) showing human-caused fires slightly outnumber lightning-caused fires in this period."
+#| warning: false
+
+fig4_cause_pie <- ggplot(cause_summary, 
+                          aes(x = "", y = fire_count, fill = CAUSE_GENERAL_KMZ)) +
+  geom_col(width = 1, color = "white", linewidth = 1) +
+  coord_polar(theta = "y") +
+  geom_text(aes(label = paste0(CAUSE_GENERAL_KMZ, "\n", 
+                                fire_count, " fires\n(", 
+                                percentage, "%)")),
+            position = position_stack(vjust = 0.5),
+            size = 4.5,
+            fontface = "bold",
+            color = "white") +
+  scale_fill_manual(
+    values = c("Human" = "#E74C3C", "Lightning" = "#F39C12"),
+    name = "Fire Cause"
+  ) +
+  labs(
+    title = "Wildfire Causes in British Columbia (2014-2016)",
+    subtitle = paste0("Total fires analyzed: ", sum(cause_summary$fire_count))
+  ) +
+  theme_void(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold", size = 15, hjust = 0.5),
+    plot.subtitle = element_text(size = 11, color = "gray30", hjust = 0.5),
+    legend.position = "bottom",
+    legend.title = element_text(face = "bold")
+  )
+
+print(fig4_cause_pie)
+```
+
+The pie chart shows human and lightning ignitions are roughly equal
+during 2014-2016—human fires are slightly more common at 53%, but it's
+pretty close to a 50-50 split.
+
+This is actually interesting because it tells us that both ignition
+sources matter in BC. Some regions are probably dominated by lightning
+fires (remote areas with lots of storms), while others are dominated by
+human fires (near roads, campgrounds, logging operations). The 50-50
+average reflects that mix.
+
+One caveat: this is only 2014-2016 data, so we don't know if this split
+is typical of other years. Maybe human ignitions are increasing over
+time, or maybe lightning is increasing as storms become more intense—but
+with only 3 years of data, I can't tell.
+
+### 3.3.2 Fire Size Comparison by Cause
+
+To compare fire sizes between ignition causes, we analyzed size
+distributions and conducted a statistical test:
+
+```{r cause-size-prep}
+
+# Prepare data for comparison
+human_fires <- fire_points_cause |>
+  st_drop_geometry() |>
+  filter(CAUSE_GENERAL_KMZ == "Human", !is.na(CURRENTSIZE), CURRENTSIZE > 0)
+
+lightning_fires <- fire_points_cause |>
+  st_drop_geometry() |>
+  filter(CAUSE_GENERAL_KMZ == "Lightning", !is.na(CURRENTSIZE), CURRENTSIZE > 0)
+
+# Statistical test
+wilcox_result <- wilcox.test(human_fires$CURRENTSIZE, 
+                              lightning_fires$CURRENTSIZE)
+
+# Summary statistics
+cause_size_stats <- fire_points_cause |>
+  st_drop_geometry() |>
+  filter(!is.na(CURRENTSIZE), CURRENTSIZE > 0) |>
+  group_by(CAUSE_GENERAL_KMZ) |>
+  summarise(
+    n = n(),
+    median_ha = round(median(CURRENTSIZE), 2),
+    mean_ha = round(mean(CURRENTSIZE), 1),
+    q25 = round(quantile(CURRENTSIZE, 0.25), 2),
+    q75 = round(quantile(CURRENTSIZE, 0.75), 1),
+    max_ha = round(max(CURRENTSIZE), 0)
+  )
+```
+
+```{r fig5-cause-size}
+#| fig-width: 10
+#| fig-height: 6
+#| fig-cap: "Fire size distributions by cause (2014-2016). Statistical test (Wilcoxon rank-sum) shows significant difference (p < 0.001), though both distributions are highly skewed."
+#| warning: false
+
+fig5_cause_size <- fire_points_cause |>
+  st_drop_geometry() |>
+  filter(!is.na(CURRENTSIZE), CURRENTSIZE > 0) |>
+  ggplot(aes(x = CAUSE_GENERAL_KMZ, y = CURRENTSIZE, fill = CAUSE_GENERAL_KMZ)) +
+  
+  # Violin plot
+  geom_violin(alpha = 0.7, scale = "width", color = "gray30", linewidth = 0.4) +
+  
+  # Boxplot overlay
+  geom_boxplot(width = 0.15, alpha = 0, color = "gray20", linewidth = 0.4) +
+  
+  # Median point
+  stat_summary(fun = median, geom = "point", size = 3, color = "black") +
+  
+  # Mean point
+  stat_summary(fun = mean, geom = "point", size = 3, 
+               color = "white", shape = 21, stroke = 1) +
+  
+  scale_fill_manual(
+    values = c("Human" = "#E74C3C", "Lightning" = "#F39C12")
+  ) +
+  
+  scale_y_log10(
+    name = "Fire Size (hectares, log10 scale)",
+    breaks = c(0.01, 0.1, 1, 10, 100, 1000, 10000, 100000),
+    labels = c("0.01", "0.1", "1", "10", "100", "1K", "10K", "100K")
+  ) +
+  
+  # Add statistical test result
+  annotate("text", x = 1.5, y = 100000, 
+           label = paste0("Wilcoxon test: p ", 
+                         ifelse(wilcox_result$p.value < 0.001, 
+                                "< 0.001", 
+                                paste0("= ", round(wilcox_result$p.value, 3)))),
+           size = 4, fontface = "italic", color = "gray30") +
+  
+  labs(
+    title = "Fire Size Distribution by Cause (2014-2016)",
+    subtitle = "Violin: density | Box: quartiles | ● Median | ○ Mean",
+    x = "Fire Cause",
+    caption = paste0("Human: median = ", cause_size_stats$median_ha[1], " ha, n = ", cause_size_stats$n[1],
+                    " | Lightning: median = ", cause_size_stats$median_ha[2], " ha, n = ", cause_size_stats$n[2])
+  ) +
+  
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold", size = 15),
+    plot.subtitle = element_text(size = 11, color = "gray30"),
+    plot.caption = element_text(size = 9, hjust = 0, color = "gray50"),
+    axis.title = element_text(face = "bold"),
+    legend.position = "none",
+    panel.grid.minor = element_blank()
+  )
+
+print(fig5_cause_size)
+```
+
+The medians differ slightly—0.10 ha for human-caused fires versus 0.03
+ha for lightning-caused fires—and the Wilcoxon rank-sum test (p \<
+0.001) confirms that this difference reflects a broader shift in the
+overall distributions. In other words, the statistical test is capturing
+distribution-wide differences rather than focusing only on the median.
+
+However, both distributions are heavily right-skewed: most fires remain
+very small (under 1 ha) regardless of cause, while a small number of
+extreme outliers extend beyond 10,000 hectares. The violin plots show
+similar shapes for both causes, with the bulk of fires concentrated at
+the bottom and long tails stretching upward.
+
+From a practical standpoint, the difference in typical fire size is
+modest. What matters more is that both human and lightning ignitions can
+escalate into large, high-impact fires under the right environmental
+conditions (drought, wind, fuel availability). **The more meaningful
+distinction between these causes is spatial** rather than size-based
+(see next map).
+
+### 3.3.3 Spatial Distribution by Cause
+
+```{r map3-cause-spatial}
+#| warning: false
+#| fig-width: 14
+#| fig-height: 7
+#| fig-cap: "Spatial distribution of fires by cause (2014-2016)."
+
+tmap_mode("plot")
+
+# Split data by cause
+human_spatial <- fire_points_cause |> filter(CAUSE_GENERAL_KMZ == "Human")
+lightning_spatial <- fire_points_cause |> filter(CAUSE_GENERAL_KMZ == "Lightning")
+
+# Create side-by-side maps
+map3_human <- tm_shape(bc_boundary) +
+  tm_polygons(fill = "#F5F5F5", col = "#BDBDBD", lwd = 0.8) +
+  tm_shape(human_spatial) +
+  tm_dots(
+    fill = "#E74C3C",
+    size = 0.12,
+    fill_alpha = 0.6
+  ) +
+  tm_title("Human-Caused Fires") +
+  tm_layout(
+    main.title.size = 1.1,
+    main.title.fontface = "bold",
+    frame = TRUE
+  ) +
+  tm_credits(paste0("n = ", nrow(human_spatial), " fires"),
+             position = c("left", "top"), size = 0.9)
+
+map3_lightning <- tm_shape(bc_boundary) +
+  tm_polygons(fill = "#F5F5F5", col = "#BDBDBD", lwd = 0.8) +
+  tm_shape(lightning_spatial) +
+  tm_dots(
+    fill = "#F39C12",
+    size = 0.12,
+    fill_alpha = 0.6
+  ) +
+  tm_title("Lightning-Caused Fires") +
+  tm_layout(
+    main.title.size = 1.1,
+    main.title.fontface = "bold",
+    frame = TRUE
+  ) +
+  tm_credits(paste0("n = ", nrow(lightning_spatial), " fires"),
+             position = c("left", "top"), size = 0.9)
+
+map3_combined <- tmap_arrange(map3_human, map3_lightning, ncol = 2)
+print(map3_combined)
+```
+
+This is the clearest difference between human and lightning fires. Look
+at the left map (human fires)—you can almost see the highway network.
+Human fires cluster near the southern interior, along major roads, and
+around populated areas. This makes perfect sense: campfires, cigarettes,
+equipment sparks, and arson all happen where people are.
+
+Lightning fires (right map) are way more spread out. They hit remote
+areas in the central and northern interior where there's minimal human
+activity but lots of thunderstorms. These are regions where a fire can
+burn for days or weeks before anyone even notices it.
+
+This geographic separation has management implications. Preventing human
+fires means focusing on education, regulations, and enforcement in
+high-use areas. Preventing lightning fires... well, you can't prevent
+lightning, so it's more about early detection and rapid response in
+remote areas.
+
+One thing I can't tell from this map: are human fires more likely to be
+detected and suppressed quickly because they're near infrastructure?
+That could explain why they appear smaller on average, even though
+Figure 5 suggested they might be larger. Detection bias is tricky.
+
+### 3.3.4 Summary: What Question 2 Shows
+
+The 2014-2016 cause data reveals some clear patterns, but also has major
+limitations:
+
+**Human and lightning ignitions are roughly equal.** During this 3-year
+window, human fires were slightly more common (53%), but it's
+essentially a 50-50 split. I don't know if this holds for other
+years—maybe human ignitions are trending up, or maybe this period was
+unusual.
+
+**Size differences are statistically significant but practically
+small.** Lightning fires are slightly larger on average, but both causes
+show the same heavily-skewed distribution: mostly tiny fires with a few
+massive outliers. The real driver of fire severity isn't cause, it's
+conditions—drought, wind, and heat.
+
+**Geography is the clearest difference.** Human fires cluster near roads
+and towns; lightning fires spread across remote interior areas. This
+makes sense and has obvious implications for where prevention efforts
+should focus.
+
+**Major limitation: only 3 years of data.** Fire cause is only available
+for 2014-2016, which is 16% of my dataset and way too short to identify
+trends. I tried to get cause data for other years but haven't found any.
+This limits what I can conclude about long-term patterns or climate
+impacts on ignition sources.
+
+# 4. Conclusions and Limitations
+
+## 4.1 Key Findings
+
+Looking at 13 years of data, BC's fire activity doesn't show a steady
+increase—instead, it comes in pulses.
+
+Extreme fire years such as 2017, 2018, and 2021 stand out sharply, but
+they are followed by comparatively quieter periods. This suggests that
+specific climate conditions in particular years (e.g., drought severity,
+heat anomalies) play a more substantial role than a continuous long-term
+increase in ignition frequency.
+
+Wildfire size distributions are highly skewed. While most fires are
+extremely small (often less than 0.1 ha), a small number of very large
+fires (≥1,000 ha) account for the majority of total burned area. Large
+fires (≥100 ha) make up only around 3% of events yet dominate ecological
+and economic impact, indicating that emergency response and mitigation
+strategies should prioritize preventing small fires from escalating,
+rather than the total number of ignitions alone.
+
+Patterns of fire cause (2014–2016 period) show that human-caused and
+lightning-caused fires occur in similar frequencies, and while lightning
+fires have a slightly larger median size, both causes can lead to very
+large, high-impact fires. Geographic context is more informative than
+cause: human-caused fires are clustered near populated and accessible
+regions, while lightning fires are distributed broadly across remote and
+forested interior regions.
+
+## 4.2 Limitations
+
+-   **Missing 2023 fire attribute data** (size, cause, type) restricts
+    interpretation of fire severity trends. While I have location data
+    for 2,293 fires in 2023, the absence of size information makes it
+    impossible to determine whether 2023 was an extreme fire year or
+    relatively mild. Fire count alone is misleading—2018 had 3,210 fires
+    and burned 1.36 million hectares (extreme), while 2019 had 1,872
+    fires but only 21,000 hectares (mild). Without size data, we can't
+    place 2023 in this context.
+
+-   **Cause information is only available for 2014–2016**. That's not
+    nearly enough to say anything meaningful about whether climate
+    change is shifting the balance between human and lightning
+    ignitions, or whether drought years favor one cause over another.
+    The patterns I found might be **specific to those three years** and
+    not representative of the full period.
+
+-   **Duplicate removal relied on YEAR–FIRENUMBER consistency**. The
+    overlapping KMZ files resulted in 28,548 duplicate records (almost
+    half the raw data). I removed them by keeping the first occurrence
+    of each unique YEAR-FIRENUMBER combination, which seems reasonable,
+    but if BC Wildfire reused fire numbers across different years, I
+    might have incorrectly removed some legitimate records.
+    Spot-checking suggested these were genuine duplicates, but there's
+    some uncertainty here.
+
+-   **Small fires might be systematically underreported.** The data
+    likely has detection bias, especially for very small fires (\<1 ha)
+    in remote areas. These fires might self-extinguish or go undetected
+    entirely, which means my dataset probably underrepresents the true
+    number of small fires. However, since large fires dominate the
+    burned area anyway, this shouldn't substantially affect the main
+    conclusions about fire severity.
+
+## 4.3 Future Work
+
+-   **Get complete 2023 data** to understand whether it was indeed an
+    extreme fire year
+-   **Find out why cause data only exists for 2014-2016** and try to
+    obtain it for other years
+-   **Overlay climate data** (temperature, precipitation, drought
+    indices) to understand *why* 2017/2018/2021/2024 were extreme—was it
+    drought? Heat waves? Both?
+-   **Analyze seasonal patterns** to see if human vs. lightning fires
+    peak at different times of year.
